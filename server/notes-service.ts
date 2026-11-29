@@ -121,6 +121,15 @@ export class NotesService {
   private workerError = ''
   private processing = false
   private closed = false
+  /**
+   * Whether a queued packet may exist. The 1 s timer is only a backstop — new
+   * work always calls `kick()` directly — so when a sweep finds the queue
+   * empty, the sweeps stop CLONING THE ENTIRE STORE EVERY SECOND until real
+   * work arrives. On a busy server the idle clone was the dominant allocation
+   * source in the process; an idle deployment should cost nothing. Starts true
+   * so packets left queued across a restart are picked up.
+   */
+  private queuedHint = true
   private readonly controllers = new Map<string, AbortController>()
   private readonly timer: ReturnType<typeof setInterval>
   private readonly rates = new Map<string, number[]>()
@@ -520,6 +529,7 @@ export class NotesService {
           else draft.contributors[index] = profile
         })
         respond(res, 201, { id })
+        this.queuedHint = true
         this.kick()
         return
       }
@@ -556,6 +566,7 @@ export class NotesService {
             row.error = undefined
             row.verified = false
           })
+          this.queuedHint = true
         } else this.publish(packet)
         respond(res, 200, { ok: true })
         this.kick()
@@ -596,6 +607,7 @@ export class NotesService {
         row.stage = 'Guide changed; re-indexing against the latest revision'
         row.verified = false
       })
+      this.queuedHint = true
       return
     }
     const parsed = parseNote(packet.after),
@@ -664,11 +676,15 @@ export class NotesService {
   }
   async drain(): Promise<void> {
     if (this.processing || this.closed) return
+    if (!this.queuedHint) return
     const packet = this.store
       .read()
       .packets.filter((row) => row.status === 'queued')
       .sort((a, b) => a.submittedAt.localeCompare(b.submittedAt))[0]
-    if (!packet) return
+    if (!packet) {
+      this.queuedHint = false
+      return
+    }
     // A new guide queued before that rule (or retried since) still carries
     // the student's level; drop it so it publishes to the whole class.
     if (packet.level && packet.fromRevision === 0 && this.unstreamed(packet.courseId)) {
