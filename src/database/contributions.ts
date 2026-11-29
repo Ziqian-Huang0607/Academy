@@ -17,9 +17,35 @@ interface SharedSnapshot {
   contributors: Contributor[]
 }
 const snapshots = new Map<string, SharedSnapshot>()
+/**
+ * Content signature of the last snapshot that was announced to the app.
+ *
+ * `cacheSharedNotes` invalidates the merged database and dispatches the global
+ * change event, which re-renders the whole route tree. The worker syncs every
+ * few seconds even when the tab is idle, and the answer is almost always
+ * "nothing changed" — announcing it anyway put the entire app through a
+ * re-render and re-merge cycle per tick for as long as the tab lived. Only a
+ * genuine change earns an announcement now.
+ */
+const announced = new Map<string, string>()
 let lastError = ''
 let syncing = false
 let generation = 0
+
+/**
+ * Everything a subscriber can render from a snapshot, as one string.
+ * `serverTime` is deliberately excluded: it changes on every response and
+ * would make every sync look like a change.
+ */
+function signatureOf(snapshot: SharedSnapshot, error: string) {
+  return JSON.stringify([
+    snapshot.notes,
+    snapshot.packets,
+    snapshot.contributors,
+    snapshot.workerError ?? '',
+    error,
+  ])
+}
 function sessionKey(courseId: string) {
   return `${courseId}::${getCourseLevel(courseId) ?? ''}`
 }
@@ -44,6 +70,7 @@ export function packetScore(packet: NotePacket) {
 export function clearContributionCache() {
   generation++
   snapshots.clear()
+  announced.clear()
   lastError = ''
   clearSharedNotes()
 }
@@ -65,12 +92,23 @@ export async function syncContributions(courseId: string) {
       return
     lastError = result.workerError ?? ''
     snapshots.set(key, result)
-    cacheSharedNotes(key, result.notes)
+    const signature = signatureOf(result, '')
+    if (announced.get(key) !== signature) {
+      announced.set(key, signature)
+      cacheSharedNotes(key, result.notes)
+    }
   } catch (error) {
     if (current === generation && actor === contributionActorId()) {
-      lastError = (error as Error).message
-      // Trigger subscribers without persisting a fake local state.
-      cacheSharedNotes(key, snapshots.get(key)?.notes ?? [])
+      // A cached snapshot stays announced as-is; a NEW error still has to
+      // reach the subscribers that render it (the reconnect banner), but the
+      // same failure repeating on every tick must not re-render the app.
+      const message = (error as Error).message
+      if (message !== lastError) {
+        lastError = message
+        const cached = snapshots.get(key)
+        if (cached) announced.set(key, signatureOf(cached, message))
+        cacheSharedNotes(key, cached?.notes ?? [])
+      }
     }
   } finally {
     syncing = false

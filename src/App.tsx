@@ -177,6 +177,10 @@ export default function App() {
     if (!launchpadChecked || getAuthSession().identityProvider !== 'launchpad') return
     let checking = false
     const verify = async () => {
+      // A hidden tab keeps its session: access is re-verified by the
+      // visibilitychange handler the moment it is shown again, and waking a
+      // background tab to ask "still you?" serves nobody.
+      if (document.visibilityState === 'hidden') return
       if (checking) return
       checking = true
       try {
